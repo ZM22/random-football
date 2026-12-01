@@ -15,6 +15,10 @@ type Player = {
   photo_url: string | null;
   card_type: 'gold' | 'icon' | 'special';
   position: string;
+  positions: {
+  position: string;
+  is_primary: boolean;
+}[];	
   overall: number | null;
   pace: number | null;
   shooting: number | null;
@@ -74,12 +78,46 @@ function DraftContent() {
 );
 
   const squadImageRef = useRef<HTMLDivElement | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const saveTimeoutRef = useRef<number | null>(null);
   const [squadName, setSquadName] = useState('');
-  const [viewedPlayerIndex, setViewedPlayerIndex] = useState<number | null>(null);
+const [viewedPlayerIndex, setViewedPlayerIndex] = useState<number | null>(null);
+
+const [userId, setUserId] = useState<string | null>(null);
+const [draftReady, setDraftReady] = useState(false);
+const [isOpeningMatchCenter, setIsOpeningMatchCenter] = useState(false);
 
   useEffect(() => {
     async function loadDraftData() {
       const supabase = createClient();
+      // Проверяем гостевую авторизацию
+const {
+  data: { session },
+  error: sessionError,
+} = await supabase.auth.getSession();
+
+if (sessionError) {
+  setError(sessionError.message);
+  setLoading(false);
+  return;
+}
+
+let currentUser = session?.user ?? null;
+
+if (!currentUser) {
+  const { data, error: authError } =
+    await supabase.auth.signInAnonymously();
+
+  if (authError || !data.user) {
+    setError(authError?.message || 'Не удалось создать гостевую сессию');
+    setLoading(false);
+    return;
+  }
+
+  currentUser = data.user;
+}
+
+setUserId(currentUser.id);
 
       const { data: formation, error: formationError } = await supabase
         .from('formations')
@@ -141,10 +179,10 @@ function DraftContent() {
           .from('players')
 	  .select('id, full_name, known_as, photo_url, card_type, nationality')
           .in('id', playerIds),
-        supabase
-          .from('player_positions')
-          .select('player_id, position')
-          .in('player_id', playerIds),
+       supabase
+  .from('player_positions')
+  .select('player_id, position, is_primary')
+  .in('player_id', playerIds),
         supabase
           .from('player_ratings')
 .select(`
@@ -239,12 +277,21 @@ const chemistryTeamsMap = new Map<
   chemistryTeamsMap.set(link.player_id, current);
 });
 
-      const positionMap = new Map<string, string[]>();
-      positionData?.forEach((item) => {
-        const current = positionMap.get(item.player_id) ?? [];
-        current.push(item.position);
-        positionMap.set(item.player_id, current);
-      });
+      const positionMap = new Map<
+  string,
+  { position: string; is_primary: boolean }[]
+>();
+
+positionData?.forEach((item) => {
+  const current = positionMap.get(item.player_id) ?? [];
+
+  current.push({
+    position: item.position,
+    is_primary: item.is_primary,
+  });
+
+  positionMap.set(item.player_id, current);
+});
 
      const ratingMap = new Map<string, number>();
 const statsMap = new Map<
@@ -305,12 +352,13 @@ ratingData?.forEach((item) => {
 
         const playerPositions = positionMap.get(player.id) ?? [];
 
-        playerPositions.forEach((position) => {
-          loadedPlayers.push({
+playerPositions.forEach((positionInfo) => {
+  loadedPlayers.push({
   ...player,
   nationality: player.nationality,
   teams: chemistryTeamsMap.get(player.id) ?? [],
-  position,
+  position: positionInfo.position,
+positions: playerPositions,
 overall: ratingMap.get(player.id) ?? null,
 pace: statsMap.get(player.id)?.pace ?? null,
 shooting: statsMap.get(player.id)?.shooting ?? null,
@@ -334,12 +382,147 @@ teamLogoUrl: teamMap.get(link.team_id)?.logo_url ?? null,
       });
 
       setPlayers(loadedPlayers);
-      setTeamNames(teams?.map((team) => team.name) ?? []);
-      setLoading(false);
+setTeamNames(teams?.map((team) => team.name) ?? []);
+
+// Ищем ранее сохранённый драфт
+const { data: savedSquad, error: savedSquadError } = await supabase
+  .from('user_squads')
+  .select('id, squad_name')
+  .eq('user_id', currentUser.id)
+  .eq('draft_key', storageKey)
+  .maybeSingle();
+
+if (savedSquadError) {
+  setError(savedSquadError.message);
+  setLoading(false);
+  return;
+}
+
+if (savedSquad) {
+  const { data: savedPlayers, error: savedPlayersError } = await supabase
+    .from('user_squad_players')
+    .select('slot_index, player_id')
+    .eq('squad_id', savedSquad.id);
+
+  if (savedPlayersError) {
+    setError(savedPlayersError.message);
+    setLoading(false);
+    return;
+  }
+
+  const restoredSelection: Record<number, Player> = {};
+
+  (savedPlayers ?? []).forEach((savedPlayer) => {
+    const slotIndex = savedPlayer.slot_index;
+    const slotPosition = formation.positions[slotIndex];
+
+    const player = loadedPlayers.find(
+      (item) =>
+        item.id === savedPlayer.player_id &&
+        item.position === slotPosition
+    );
+
+    if (player) {
+      restoredSelection[slotIndex] = player;
+    }
+  });
+
+  setSelected(restoredSelection);
+  setSeenIds(
+    new Set(Object.values(restoredSelection).map((player) => player.id))
+  );
+  setSquadName(savedSquad.squad_name ?? '');
+}
+
+setDraftReady(true);
+setLoading(false);
     }
 
     loadDraftData();
   }, [formationCode, nationalId, favoriteId, rivalId]);
+  
+  useEffect(() => {
+  if (!userId || !draftReady) return;
+
+  saveTimeoutRef.current = window.setTimeout(() => {
+    const currentPlayers = Object.entries(selected).map(
+      ([slotIndex, player]) => ({
+        slot_index: Number(slotIndex),
+        player_id: player.id,
+      })
+    );
+
+    saveQueueRef.current = saveQueueRef.current
+      .catch(() => {
+        // Позволяем очереди продолжить работу после ошибки
+      })
+      .then(async () => {
+        // Сохраняем основную информацию о составе
+        const { data: savedSquad, error: squadError } = await supabase
+          .from('user_squads')
+          .upsert(
+            {
+              user_id: userId,
+              draft_key: storageKey,
+              squad_name: squadName,
+              formation_code: formationCode,
+              team_ids: teamIds,
+              is_complete: currentPlayers.length === 11,
+              updated_at: new Date().toISOString(),
+            },
+            {
+              onConflict: 'user_id,draft_key',
+            }
+          )
+          .select('id')
+          .single();
+
+        if (squadError) throw squadError;
+
+        // Обновляем игроков состава
+        const { error: deleteError } = await supabase
+          .from('user_squad_players')
+          .delete()
+          .eq('squad_id', savedSquad.id);
+
+        if (deleteError) throw deleteError;
+
+        if (currentPlayers.length > 0) {
+          const { error: insertError } = await supabase
+            .from('user_squad_players')
+            .insert(
+              currentPlayers.map((player) => ({
+                ...player,
+                squad_id: savedSquad.id,
+              }))
+            );
+
+          if (insertError) throw insertError;
+        }
+
+        console.log('Драфт автоматически сохранён');
+      })
+      .catch((saveError) => {
+        console.error('Ошибка автосохранения драфта:', saveError);
+      });
+  }, 700);
+
+  return () => {
+  if (saveTimeoutRef.current !== null) {
+    window.clearTimeout(saveTimeoutRef.current);
+  }
+};
+}, [
+  userId,
+  draftReady,
+  selected,
+  squadName,
+  storageKey,
+  formationCode,
+  nationalId,
+  favoriteId,
+  rivalId,
+]);
 
   function openSlot(index: number) {
     if (activeSlot !== null) return;
@@ -456,9 +639,150 @@ setActiveSlot(index);
   setActiveSlot(null);
 }
 
-function createNewDraft() {
+function movePlayer(fromIndex: number, toIndex: number) {
+  if (fromIndex === toIndex) return;
+
+  setSelected((previous) => {
+    const sourcePlayer = previous[fromIndex];
+
+    if (!sourcePlayer) return previous;
+
+    const next = { ...previous };
+    const targetPlayer = next[toIndex];
+
+    if (targetPlayer) {
+      next[fromIndex] = targetPlayer;
+    } else {
+      delete next[fromIndex];
+    }
+
+    next[toIndex] = sourcePlayer;
+
+    return next;
+  });
+
+  setViewedPlayerIndex((previous) => {
+    if (previous === fromIndex) return toIndex;
+    if (previous === toIndex) return fromIndex;
+    return previous;
+  });
+}
+
+async function openMatchCenter() {
+  if (selectedCount !== 11) {
+    setError('Для перехода к матчу нужно выбрать всех 11 игроков');
+    return;
+  }
+
+  if (!userId) {
+    setError('Не удалось определить пользователя');
+    return;
+  }
+
+  setIsOpeningMatchCenter(true);
+  setError('');
+
+  try {
+    // Отменяем ожидающее автосохранение
+    if (saveTimeoutRef.current !== null) {
+      window.clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+
+    // Дожидаемся всех уже запущенных сохранений
+    await saveQueueRef.current.catch(() => {});
+
+    const currentPlayers = Object.entries(selected).map(
+      ([slotIndex, player]) => ({
+        slot_index: Number(slotIndex),
+        player_id: player.id,
+      })
+    );
+
+    // Сохраняем основную информацию о составе
+    const { data: savedSquad, error: squadError } = await supabase
+      .from('user_squads')
+      .upsert(
+        {
+          user_id: userId,
+          draft_key: storageKey,
+          squad_name: squadName,
+          formation_code: formationCode,
+          team_ids: teamIds,
+          is_complete: true,
+          updated_at: new Date().toISOString(),
+        },
+        {
+          onConflict: 'user_id,draft_key',
+        }
+      )
+      .select('id')
+      .single();
+
+    if (squadError) throw squadError;
+
+    // Обновляем игроков состава
+    const { error: deleteError } = await supabase
+      .from('user_squad_players')
+      .delete()
+      .eq('squad_id', savedSquad.id);
+
+    if (deleteError) throw deleteError;
+
+    const { error: insertError } = await supabase
+      .from('user_squad_players')
+      .insert(
+        currentPlayers.map((player) => ({
+          ...player,
+          squad_id: savedSquad.id,
+        }))
+      );
+
+    if (insertError) throw insertError;
+
+    // Переходим к центру матча
+    router.push(`/match-center?squad=${savedSquad.id}`);
+  } catch (saveError) {
+    console.error('Ошибка подготовки состава к матчу:', saveError);
+
+    setError(
+      saveError instanceof Error
+        ? saveError.message
+        : 'Не удалось сохранить состав'
+    );
+
+    setIsOpeningMatchCenter(false);
+  }
+}
+
+async function createNewDraft() {
+  // Отменяем ожидающее автосохранение
+  if (saveTimeoutRef.current !== null) {
+    window.clearTimeout(saveTimeoutRef.current);
+  }
+
+  // Дожидаемся уже запущенных операций сохранения
+  await saveQueueRef.current.catch(() => {});
+
+  if (!userId) {
+    setError('Не удалось определить пользователя');
+    return;
+  }
+
+  // Удаляем сохранённый драфт из Supabase
+  const { error: deleteError } = await supabase
+    .from('user_squads')
+    .delete()
+    .eq('user_id', userId)
+    .eq('draft_key', storageKey);
+
+  if (deleteError) {
+    setError(`Не удалось удалить драфт: ${deleteError.message}`);
+    return;
+  }
+
   localStorage.removeItem(storageKey);
-  setSquadName('');
+
   window.location.href = '/';
 }
 
@@ -492,6 +816,7 @@ async function saveDraft() {
       photo_url: player.photo_url,
       card_type: player.card_type,
       position: player.position,
+      positions: player.positions,
       pace: player.pace,
       shooting: player.shooting,
       passing: player.passing,
@@ -529,7 +854,7 @@ const {
   score: chemistryScore,
   maxScore: chemistryMaxScore,
   pairs: chemistryPairs,
-} = calculateFormationChemistry(formationCode, selected);
+} = calculateFormationChemistry(formationCode, selected, positions)
 
   return (
     <main className="shell">
@@ -565,6 +890,7 @@ const {
 
   <div className="full-squad-pitch">
     <FootballPitch
+      onMove={movePlayer}
       chemistryPairs={chemistryPairs}
       formation={formationCode}
       positions={positions}
@@ -650,6 +976,19 @@ const {
     </button>
 
     <button
+  className="finish-button match-center-entry"
+  disabled={
+    selectedCount !== 11 ||
+    replacementMode ||
+    activeSlot !== null ||
+    isOpeningMatchCenter
+  }
+  onClick={openMatchCenter}
+>
+  {isOpeningMatchCenter ? 'СОХРАНЯЕМ СОСТАВ...' : 'ПЕРЕЙТИ К МАТЧУ'}
+</button>
+
+    <button
       className="finish-button"
       disabled={replacementMode || activeSlot !== null}
       onClick={createNewDraft}
@@ -701,6 +1040,7 @@ const {
             </div>
 
        <FootballPitch
+  onMove={movePlayer}
   chemistryPairs={chemistryPairs}
   formation={formationCode}
   positions={positions}
@@ -714,6 +1054,7 @@ const {
   photo_url: player.photo_url,
   card_type: player.card_type,
   position: player.position,
+  positions: player.positions,
 
   pace: player.pace,
   shooting: player.shooting,

@@ -1,6 +1,8 @@
 
 'use client';
 
+import { useRef, useState } from 'react';
+
 type PlayerOnPitch = {
   id: string;
   name: string;
@@ -8,6 +10,10 @@ type PlayerOnPitch = {
   photo_url: string | null;
   card_type: 'gold' | 'icon' | 'special';
   position: string;
+  positions: {
+  position: string;
+  is_primary: boolean;
+}[];
 
   pace: number | null;
   shooting: number | null;
@@ -28,6 +34,7 @@ type FootballPitchProps = {
   formation: string;
   positions: string[];
   selected: Record<number, PlayerOnPitch>;
+  onMove: (fromIndex: number, toIndex: number) => void;
   onSelect: (index: number) => void;
   viewMode?: boolean;
     chemistryPairs?: {
@@ -67,8 +74,8 @@ const layouts: Record<string, Point[]> = {
   { x: 65, y: 75 }, // CB
   { x: 88, y: 68 }, // RB
 
-  { x: 34, y: 48 }, // CDM
-  { x: 66, y: 48 }, // CDM
+  { x: 30, y: 50 }, // CDM
+  { x: 70, y: 50 }, // CDM
 
   { x: 50, y: 38 }, // CAM
 
@@ -104,16 +111,16 @@ const layouts: Record<string, Point[]> = {
 ],
   '3-5-2': [
   { x: 50, y: 90 }, // GK
-  { x: 20, y: 68 }, // CB
+  { x: 18, y: 68 }, // CB
   { x: 50, y: 68 }, // CB
-  { x: 80, y: 68 }, // CB
+  { x: 82, y: 68 }, // CB
   { x: 12, y: 43 }, // LWB
   { x: 34, y: 52 }, // CM
   { x: 66, y: 52 }, // CM
   { x: 50, y: 34 }, // CAM
   { x: 88, y: 43 }, // RWB
-  { x: 36, y: 17 }, // ST
-  { x: 64, y: 17 }, // ST
+  { x: 36, y: 13 }, // ST
+  { x: 64, y: 13 }, // ST
 ],
   '4-2-2-2': [
   { x: 50, y: 90 }, // GK
@@ -148,10 +155,95 @@ export default function FootballPitch({
   positions,
   selected,
   onSelect,
+  onMove,
   viewMode = false,
   chemistryPairs = [],
 }: FootballPitchProps) {
   const points = layouts[formation] ?? layouts['4-3-3'];
+  const dragRef = useRef<{
+  from: number;
+  pointerId: number;
+} | null>(null);
+
+const suppressClickRef = useRef(false);
+
+const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+const [dropTargetIndex, setDropTargetIndex] = useState<number | null>(null);
+
+function handlePointerDown(
+  event: React.PointerEvent<HTMLButtonElement>,
+  index: number
+) {
+  if (!selected[index] || !onMove) return;
+
+  event.preventDefault();
+
+  dragRef.current = {
+    from: index,
+    pointerId: event.pointerId,
+  };
+
+  setDraggingIndex(index);
+  event.currentTarget.setPointerCapture(event.pointerId);
+}
+
+function handlePointerMove(event: React.PointerEvent<HTMLButtonElement>) {
+  if (!dragRef.current) return;
+  if (dragRef.current.pointerId !== event.pointerId) return;
+
+  const element = document.elementFromPoint(
+    event.clientX,
+    event.clientY
+  );
+
+  const marker = element?.closest<HTMLElement>('[data-slot-index]');
+
+  if (!marker) {
+    setDropTargetIndex(null);
+    return;
+  }
+
+  const targetIndex = Number(marker.dataset.slotIndex);
+
+  setDropTargetIndex(
+    Number.isInteger(targetIndex) ? targetIndex : null
+  );
+}
+
+function handlePointerUp(event: React.PointerEvent<HTMLButtonElement>) {
+  const drag = dragRef.current;
+
+  if (!drag || drag.pointerId !== event.pointerId) return;
+
+  const element = document.elementFromPoint(
+    event.clientX,
+    event.clientY
+  );
+
+  const marker = element?.closest<HTMLElement>('[data-slot-index]');
+
+  if (marker) {
+    const targetIndex = Number(marker.dataset.slotIndex);
+
+    if (
+      Number.isInteger(targetIndex) &&
+      targetIndex !== drag.from
+    ) {
+      onMove(drag.from, targetIndex);
+      suppressClickRef.current = true;
+    }
+  }
+
+  dragRef.current = null;
+  setDraggingIndex(null);
+  setDropTargetIndex(null);
+}
+
+function handlePointerCancel() {
+  dragRef.current = null;
+  setDraggingIndex(null);
+  setDropTargetIndex(null);
+}
 
   return (
     <div className="football-pitch">
@@ -184,7 +276,7 @@ export default function FootballPitch({
           if (!from || !to) return null;
 
           const color =
-  pair.strength === 3
+  pair.strength >= 3
     ? '#22c55e'
     : pair.strength === 2
       ? '#facc15'
@@ -200,7 +292,7 @@ export default function FootballPitch({
               x2={to.x}
               y2={to.y}
               stroke={color}
-              strokeWidth={pair.strength === 3 ? 0.9 : 0.7}
+              strokeWidth={pair.strength >= 3 ? 0.9 : 0.7}
               strokeLinecap="round"
               opacity={0.85}
             />
@@ -213,29 +305,75 @@ export default function FootballPitch({
         const player = selected[index];
 
         if (!point) return null;
+	
+	console.log('CHEMISTRY DEBUG', {
+  formation,
+  positions,
+  chemistryPairs,
+  points,
+  lm: {
+    position: positions[5],
+    point: points[5],
+    player: selected[5],
+  },
+  leftST: {
+    position: positions[9],
+    point: points[9],
+    player: selected[9],
+  },
+});
 
+  const isPrimaryPosition = player?.positions?.some(
+  (p) => p.position === position && p.is_primary
+);
+	
         return (
           <button
-            key={`${position}-${index}`}
-            type="button"
-            className={`pitch-marker ${player ? 'has-player' : ''}`}
-            style={{
-  left: `${point.x}%`,
-  top: `${point.y}%`,
-  zIndex: 10,
-}}
-            onClick={() => onSelect(index)}
-            title={player?.name || `Выбрать игрока: ${position}`}
-          >
-           {player ? (
+  key={`${position}-${index}`}
+  data-slot-index={index}
+  type="button"
+  className={`pitch-marker ${
+    player ? 'has-player' : ''
+  } ${
+    draggingIndex === index ? 'is-dragging' : ''
+  } ${
+    dropTargetIndex === index ? 'is-drop-target' : ''
+  }`}
+  style={{
+    left: `${point.x}%`,
+    top: `${point.y}%`,
+    zIndex: draggingIndex === index ? 30 : 10,
+    touchAction: player ? 'none' : 'auto',
+  }}
+  onPointerDown={(event) => handlePointerDown(event, index)}
+  onPointerMove={handlePointerMove}
+  onPointerUp={handlePointerUp}
+  onPointerCancel={handlePointerCancel}
+  onClick={() => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+
+    onSelect(index);
+  }}
+  title={player?.name || `Выбрать игрока: ${position}`}
+>
+  {player ? (
+  
   <span className={`pitch-ultimate-card pitch-card-${player.card_type}`}>
     <span className="pitch-card-top">
       <span className="pitch-card-overall">
         {player.overall ?? '—'}
       </span>
-      <span className="pitch-card-position">
-        {player.position}
-      </span>
+     <span 
+       className="pitch-card-position"
+       style={{
+         color: isPrimaryPosition ? '#000000' : '#ef4444',
+       }}
+     >
+       {position}
+     </span>
     </span>
 
     <span className="pitch-card-photo">
